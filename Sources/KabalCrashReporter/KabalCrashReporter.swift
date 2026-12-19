@@ -56,7 +56,8 @@ public final class KabalCrashReporter {
         config = Config(
             apiURL: config.apiURL,
             appVersion: config.appVersion,
-            userId: userId
+            userId: userId,
+            apiKey: config.apiKey
         )
     }
     

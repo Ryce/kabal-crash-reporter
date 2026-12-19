@@ -1,8 +1,41 @@
 name = "kabal-crash-reporter"
 main = "src/index.ts"
-compatibility_date = "2025-01-01"
+compatibility_date = "2026-12-19"
+account_id = "ad071e2ea724c6a2d1847c0010640b3e"
+workers_dev = true
+preview_urls = false
+
+# Secrets (never commit values; set with `wrangler secret put`):
+#   API_SECRET        - ingest key for POST /crashes (X-API-Key)
+#   ADMIN_API_SECRET  - read/update key for GET/PATCH (X-Admin-Key, or X-API-Key)
+
+[vars]
+# Keep "true" in production. Set to "false" only as a temporary bridge if a
+# shipped iOS build does not send X-API-Key. That mode is a residual risk.
+REQUIRE_INGEST_AUTH = "true"
+
+[observability]
+enabled = true
+
+[observability.logs]
+enabled = true
+head_sampling_rate = 1
+
+[observability.traces]
+enabled = true
+head_sampling_rate = 0.1
 
 [[d1_databases]]
 binding = "DB"
 database_name = "kabal-crashes"
 database_id = "d79cefb1-8c42-4658-9a46-cc9685c8804b"
+migrations_dir = "migrations"
+
+# Per-colo ingest limit. namespace_id must stay unique on the Rzy LLC account.
+[[ratelimits]]
+name = "INGEST_RATE_LIMITER"
+namespace_id = "791001"
+
+  [ratelimits.simple]
+  limit = 60
+  period = 60
