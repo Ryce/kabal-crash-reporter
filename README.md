@@ -1,171 +1,95 @@
 # Kabal Crash Reporter
 
-Custom crash reporting system for Kabal (iOS + Backend).
+Crash ingest Worker + iOS SDK for Kabal. Crash payloads are **untrusted user content** — they are stored in D1, never executed, and must never be piped into an LLM or auto-PR agent.
 
 ## Architecture
 
 ```
-┌─────────────┐    ┌──────────────────┐    ┌─────────┐
-│   iOS App   │───▶│  Cloudflare      │───▶│   D1   │
-│  (KSCrash)  │    │  Worker API      │    │ SQLite │
-└─────────────┘    └──────────────────┘    └─────────┘
-                                     │
-┌─────────────┐                      │
-│   Backend   │──────────────────────┘
-│  (Lambda)   │
-└─────────────┘
-
-       │
-       ▼
-┌─────────────────────────────────────────┐
-│  Cron Job (OpenClaw)                    │
-│  - Query new crashes                    │
-│  - Analyze stack traces                 │
-│  - Fix bugs autonomously                │
-└─────────────────────────────────────────┘
+iOS app / backend  --POST /crashes-->  Cloudflare Worker  -->  D1 (kabal-crashes)
+                                          ^
+admin / triage     --GET/PATCH + admin key--+
 ```
 
-## Setup
+There is **no** autonomous “analyze and fix” cron in this repository. Do not add one.
 
-### 1. Create D1 Database
+## API
+
+| Method | Path | Auth | Notes |
+| --- | --- | --- | --- |
+| POST | `/crashes` | `X-API-Key: API_SECRET` | Ingest. JSON schema + 256 KiB limit |
+| GET | `/crashes` | `X-Admin-Key` | List (`status`, `platform`, `limit`) |
+| GET | `/crashes/new` | `X-Admin-Key` | `status=new`, max 50 |
+| PATCH | `/crashes/:id` | `X-Admin-Key` | `status`, `fix_commit`, `fix_pr_url`, `notes` |
+| GET | `/health` | none | Liveness only |
+
+`GET /crashes` is **not** public. That was a bug in the previous Worker.
+
+## iOS compatibility (v1.3.1)
+
+**Backwards-compatible without an SDK change**
+
+- Same URL: `POST /crashes`
+- Same JSON fields: `platform`, `app_version`, `error_name`, `message`, `stack_trace`, `user_id`, `device_info`, `context`
+- `device_info` as an object **or** a JSON string (the SDK stringifies it)
+- Empty strings for optional fields stored as null
+- KSCrash native reports (`crash` + `system`/`report`) are accepted and mapped to the same columns
+
+**Requires app configuration, not an SDK rewrite**
+
+- `POST /crashes` requires `X-API-Key`. The v1.3.1 SDK already sends this when `Config.apiKey` is set. If TestMaxx does not pass `apiKey`, either set it in the app **or** temporarily deploy with `REQUIRE_INGEST_AUTH=false` (residual risk; turn it back on).
+
+**Would need an iOS update**
+
+- Making ingest auth mandatory in the SDK (`apiKey` non-optional)
+- Sending a separate admin key from the client (the client should never have the admin key)
+- Changing field names or moving off `/crashes`
+
+`setUserId` now preserves `apiKey` (it previously dropped it, so later reports could lose ingest auth).
+
+## Local development
 
 ```bash
-# In the kabal-crash-reporter directory
-wrangler d1 create kabal-crashes
-# Copy the database_id to wrangler.toml
+npm install
+cp .dev.vars.example .dev.vars
+npx wrangler types
+npm run typecheck
+npm test
+npm run build
 ```
 
-### 2. Apply Schema
+## Redeploy to the Rzy LLC Cloudflare account
+
+Account: **Rzy LLC** (`ad071e2ea724c6a2d1847c0010640b3e`)  
+Existing D1: **kabal-crashes** (`d79cefb1-8c42-4658-9a46-cc9685c8804b`)  
+The Worker script is currently **deleted** (clients get HTTP 404).
+
+1. Make this GitHub repository **private**.
+2. Rotate Cloudflare deploy tokens if they may have leaked.
+3. From this directory, authenticated as a member of Rzy LLC:
 
 ```bash
-wrangler d1 execute kabal-crashes --file=schema.sql
+npx wrangler secret put API_SECRET
+npx wrangler secret put ADMIN_API_SECRET
+npx wrangler d1 execute kabal-crashes --remote --file=schema.sql
+npx wrangler deploy
 ```
 
-### 3. Deploy Worker
+`schema.sql` uses `IF NOT EXISTS` and will not drop the existing 50 crash rows. The live table already has `feedback_type` and `fingerprint` columns.
+
+4. Confirm:
 
 ```bash
-wrangler deploy
+curl -sS https://kabal-crash-reporter.hamon-riazy.workers.dev/health
+curl -sS -X POST https://kabal-crash-reporter.hamon-riazy.workers.dev/crashes \
+  -H 'Content-Type: application/json' \
+  -H "X-API-Key: $API_SECRET" \
+  -d '{"platform":"ios","app_version":"1.3.1","error_name":"deploy_smoke"}'
 ```
 
-### 4. iOS Setup
+Unauthorized `GET /crashes` must return 401.
 
-Add to your `Package.swift` or via SPM in Xcode:
-
-```swift
-// Package URL: https://github.com/Ryce/kabal-crash-reporter
-// From: https://github.com/Ryce/kabal-crash-reporter/ios
-```
-
-In your App delegate:
-
-```swift
-import KabalCrashReporter
-
-func application(_ application: UIApplication, 
-                 didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]?) -> Bool {
-    
-    let config = KabalCrashReporter.Config(
-        apiURL: "https://kabal-crash-reporter.<your-subdomain>.workers.dev/crashes",
-        appVersion: Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.0.0",
-        userId: currentUserId  // Optional
-    )
-    
-    KabalCrashReporter(config: config).start()
-    
-    return true
-}
-```
-
-### 5. Backend Setup
-
-Add to your Lambda handler:
-
-```typescript
-import type { APIGatewayProxyHandler } from 'aws-lambda';
-
-export const handler: APIGatewayProxyHandler = async (event) => {
-  try {
-    // Your handler logic
-    return { statusCode: 200, body: 'OK' };
-  } catch (error) {
-    // Report to crash reporter
-    await fetch('https://kabal-crash-reporter.<your-subdomain>.workers.dev/crashes', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        platform: 'backend',
-        app_version: process.env.APP_VERSION,
-        error_name: error.name,
-        message: error.message,
-        stack_trace: error.stack,
-        context: {
-          requestId: event.requestContext?.requestId,
-          path: event.path,
-        }
-      })
-    });
-    
-    throw error;
-  }
-};
-```
-
-## dSYM Setup (for iOS symbolication)
-
-### Option 1: Xcode Cloud
-
-Add to your Xcode Cloud workflow:
-
-```yaml
-# ci_post_clone.sh or similar
-- script: |
-    cd $CI_ARCHIVE_PRODUCTS_PATH
-    for dSYM in $(find . -name "*.dSYM"); do
-      echo "Uploading $dSYM..."
-      # Upload to R2
-    done
-  name: Upload dSYMs
-```
-
-### Option 2: App Store Connect API
-
-See `scripts/download-dsyms.sh`
-
-## Cron Job (Autonomous Fixes)
-
-Add to OpenClaw via `HEARTBEAT.md` or cron:
-
-```yaml
-# cron.yaml
-crons:
-  - name: crash-reporter
-    schedule: "0 * * * *"  # Every hour
-    command: |
-      # Query new crashes from D1
-      wrangler d1 execute kabal-crashes --sql "SELECT * FROM crashes WHERE status = 'new'"
-      # For each crash, analyze and fix
-```
-
-## API Endpoints
-
-| Method | Path | Description |
-|--------|------|-------------|
-| POST | `/crashes` | Submit crash report |
-| GET | `/crashes` | List crashes (query params: status, platform, limit) |
-| GET | `/crashes/new` | Get new crashes for cron |
-| PATCH | `/crashes/:id` | Update crash status |
-| GET | `/health` | Health check |
-
-## Environment Variables
-
-| Variable | Description |
-|----------|-------------|
-| `ASC_API_KEY` | App Store Connect API Key |
-| `ASC_ISSUER_ID` | App Store Connect Issuer ID |
-| `R2_ACCOUNT_ID` | Cloudflare R2 Account ID |
-| `R2_ACCESS_KEY` | R2 Access Key |
-| `R2_SECRET_KEY` | R2 Secret Key |
+Optional: restore the custom domain with a `routes` entry for `crash.getkabal.com` (zone `getkabal.com` is on this account) after the workers.dev smoke test.
 
 ## License
 
-Private - Ryce.
+Private — Ryce / Rzy LLC.

@@ -1,0 +1,5 @@
+# Require a human review on automation and Worker changes.
+* @Ryce
+.github/ @Ryce
+src/ @Ryce
+wrangler.toml @Ryce
